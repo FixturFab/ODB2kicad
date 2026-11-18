@@ -56,7 +56,7 @@ from kicad_render import KicadBoard  # noqa: E402
 from odb_render import OdbJob, layer_class  # noqa: E402
 from valor_oracle import DirectOdbOracle, ValorClient, find_odb_root, parse_info_file  # noqa: E402
 
-HARNESS_VERSION = "0.1.0"
+HARNESS_VERSION = "0.2.0"  # 0.2.0: step origin, layer output transforms, T text from fonts, document layers, .z files, first step by COL
 CLASSES = ("cu_outer", "cu_inner", "mask", "paste", "silk", "edge", "drill", "doc")
 ARCHIVE_EXT = (".tgz", ".tar.gz", ".zip", ".tar")
 
