@@ -27,6 +27,11 @@ Fixes the web demo stopping with "Error: Aborted(). Build with -sASSERTIONS for 
 - Unit tests 85/85: `parse_int_does_not_throw`, `named_attribute_keys_and_bad_indices_are_skipped`.
 - WASM node tests 19/19. Test 17: named attribute keys convert, byte-identical to native, and a remaining throw is reported without a crash, after which the module still converts. Test 18: the same through the raw module, which the old demo called. Test 19: a made-up rigid-flex job (named keys, parts on inner faces, a drawing layer over the limit) as a `.tgz` is byte-identical to native. Tests 17 and 18 fail on the 0.4.0 WASM with the reported `Aborted()`.
 
+### Docs and test fixtures
+- The bundled 12-layer INCH sample job with compressed files is removed; its coverage (compressed `.z` files, INCH by default with no `UNITS` lines, ten copper layers with negative planes, parts on both sides, process-map text, a drill tools table, a matrix row gap, no `misc/info`) moves to a made-up job, `test/synthetic_odb.py --variant multilayer`, used by `test_simple.sh`, the oracle suite (`--sample multilayer`), the oracle self-tests and the WASM node test. The compressed-file unit test uses bytes made from our own content.
+- The made-up job with a millimeter font, filled glyphs, V text and arcs without a direction is now `test/synthetic_odb.py --variant glyphs` (same board; its font is `fonts/mmfont`).
+- Comments and docs describe the reader's behavior directly.
+
 ## 0.4.0 (2026-11-16)
 
 Closes the remaining gaps in how the converter reads the ODB++ format, checked on a 12-layer INCH job with compressed files. Highlights:
@@ -108,8 +113,8 @@ These rules refine the items below.
 - The oracle's rotation check compares angles instead of crashing on a turned part, its component count leaves out the converter's board-only footprints, and a 12-layer job with compressed files is a registered sample (all 8 checks pass since the outline and pin 1 checks were rewritten, above).
 - The round-up harness is 0.2.0: its reference applies the step origin and layer output transforms, strokes text from the font, maps document layers, reads `.z` files and picks the first step by COL.
 - `wasm/dist` rebuilt (emsdk 3.1.50) with every C++ change; WASM output is byte-identical to native on every public and made-up board. `wasm/odb2kicad-wasm.tgz` is repacked at 0.4.0.
-- `test/synthetic_odb.py --variant multilayer`: a made-up INCH job with ten copper layers and compressed files.
-- `test/synthetic_odb.py --variant origin`, `--variant stackup` and `--variant glyphs` (a millimetre font with filled glyphs, V text, arcs without a direction); the round-up's reference applies the step origin and the layer output transforms, strokes text from the font and maps document layers the same way.
+- A sample: a 12-layer INCH job with compressed files (removed again after 0.4.0, see Unreleased).
+- `test/synthetic_odb.py --variant origin`, `--variant stackup` and a third variant (now `--variant glyphs`: a millimetre font with filled glyphs, V text, arcs without a direction); the round-up's reference applies the step origin and the layer output transforms, strokes text from the font and maps document layers the same way.
 
 ## 0.3.1 (2026-11-06)
 
