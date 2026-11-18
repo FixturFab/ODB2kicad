@@ -14,11 +14,15 @@ odb2kicad/                  # C++ converter
     model/
       odb_design.h          # ODB++ data model structs
       kicad_pcb.h           # KiCad PCB data model structs
-    odb_parser/             # 10 modular parsers (matrix, features, components, etc.)
+    odb_parser/             # modular parsers (matrix, features, components, eda, netlist, tools,
+                            #   attrlist, font, ...) + odb_parser.cpp, the orchestrator (steps, units,
+                            #   origin, text strokes, thickness, job checks)
     writer/
       kicad_writer.cpp/.h   # Emits .kicad_pcb s-expression output
+      keyhole.cpp/.h        # holes folded into an outline (grid search; keyholeReference() = brute force)
     util/
       coord.h               # Coordinate types
+      odb_file.cpp/.h       # openOdbFile(): a job file or its UNIX-compressed twin (<name>.z)
       string_utils.cpp/.h   # String helpers
 
 wasm/                       # JS/npm wrapper around the WASM build
@@ -29,7 +33,7 @@ wasm/                       # JS/npm wrapper around the WASM build
   scripts/build.mjs         # Copies WASM artifacts into dist/
   dist/                     # Built artifacts (committed)
   demo/index.html           # Browser demo page (deployed to GitLab Pages)
-  test/test-node.mjs        # Node.js integration tests (11 tests)
+  test/test-node.mjs        # Node.js integration tests (16 tests)
 
 samples/
   odb-output/               # Simple 2-resistor test board
@@ -59,6 +63,11 @@ Produces `odb2kicad/build/odb2kicad`. Requires CMake 3.10+ and a C++17 compiler.
 ./odb2kicad/build/odb2kicad samples/odb-output output.kicad_pcb
 # Or write to stdout:
 ./odb2kicad/build/odb2kicad samples/odb-output
+# --report: what the reader chose and assumed; --step <name>: one step of a multi-step job
+# (a panel step, STEP-REPEAT, holds a copy of each placed step; --no-panels leaves them out)
+# (with an output file, every other step is written beside it as <job>__<step>.kicad_pcb);
+# --document-layers all|none|N: document layers drawn on free User.N layers (default N = 100000)
+./odb2kicad/build/odb2kicad --report samples/odb-kitchen-sink /tmp/kitchen.kicad_pcb
 ```
 
 ### Docker Build (Cross-Platform)
@@ -123,15 +132,24 @@ The `wasm/dist/` directory is committed to the repo so the npm package can be in
 
 ## Testing
 
-### Native smoke tests (60+ assertions)
+### Unit tests (82 cases)
+
+```bash
+bash odb2kicad/test/run_unit_tests.sh [name-filter]   # plain g++, no cmake needed
+```
+
+### Native smoke tests (80+ assertions)
 
 ```bash
 cd odb2kicad && bash test/test_simple.sh
 ```
 
-Requires the native CLI to be built first. Tests both sample boards.
+Requires the native CLI to be built first (the CMake build defaults to Release) and `python3` (the
+multilayer section makes its job with `test/synthetic_odb.py --variant multilayer`: 10 copper
+layers, INCH by default, compressed `.z` files, text, drill tools, parts on both sides). Tests the
+sample boards and made-up jobs.
 
-### WASM integration tests (11 tests)
+### WASM integration tests (16 tests)
 
 ```bash
 cd wasm && node test/test-node.mjs
@@ -139,7 +157,8 @@ cd wasm && node test/test-node.mjs
 
 Requires both native CLI and WASM to be built. Tests include:
 - Directory-based and archive-based conversion (.tgz, .zip)
-- WASM vs native byte-identical parity
+- WASM vs native byte-identical parity (odb-output, and the synthetic multilayer job with its compressed files; needs `python3`)
+- Multi-step jobs (`{ step }`), the `report` and `steps` fields
 - Error handling (empty input, invalid archives)
 - Sequential conversion cleanup (MEMFS isolation)
 
@@ -157,8 +176,13 @@ test/
 
 **Run all oracle tests:**
 ```bash
-python test/run_oracle_tests.py
+python test/run_oracle_tests.py                          # converts and compares every registered sample
+python test/run_oracle_tests.py --sample multilayer      # one sample (converted first; this one is made up at run time)
+python test/run_oracle_tests.py --sample simple --stored # compare samples/test.kicad_pcb instead
+python3 -m unittest discover -s test -p 'test_compare_oracle.py'  # the checks fail on broken boards
 ```
+Needs the native converter built. A sample that cannot be converted or compared is an ERROR,
+and an ERROR fails the run (exit 1) like a FAIL does.
 
 **Run structural comparison on a specific sample:**
 ```bash
@@ -171,10 +195,12 @@ python test/visual_compare.py samples/odb-output samples/test.kicad_pcb --output
 ```
 
 **What gets compared:**
-- Component count (oracle vs KiCad footprints)
-- Feature counts (pads, lines, arcs per layer)
-- Bounding box dimensions
-- Trace/segment counts on copper layers
+- Component count (oracle vs KiCad footprints), positions and rotations
+- Feature counts (pads, lines, arcs per layer; informational)
+- Bounding box: the profile's extent against Edge.Cuts', edge by edge (arcs with their bulge)
+- Pin 1 positions: each footprint's pin 1 pad turned by the footprint angle and placed, against
+  the ODB++ TOP record (pin named `1`, else the part's first terminal)
+- Trace/segment counts on copper layers (informational)
 
 ### ODB++ round-up (Linux / headless)
 
@@ -187,7 +213,11 @@ python3 -I test/synthetic_odb.py /tmp/synth                      # made-up board
 python3 -I test/synthetic_odb.py /tmp/synth --variant symbols    # every standard symbol 0.3.0 missed (also: outline, negative)
 python3 -I test/roundup.py /tmp/synth/* samples/odb-rotation --out /tmp/roundup \
     --converter odb2kicad=native:odb2kicad/build/odb2kicad --converter other=pcb:/path/to/boards/
-python3 -m unittest discover -s test -p 'test_roundup.py'        # 15 tests, made-up boards only
+python3 -I test/synthetic_odb.py /tmp/synth --variant text       # also: origin, stackup, steps (the 0.4.0 boards)
+python3 -I test/synthetic_odb.py /tmp/synth --variant glyphs     # mm font, POLYGON glyphs, V text, arcs without a direction
+python3 -I test/synthetic_odb.py /tmp/synth --variant multilayer # 10 copper layers, INCH by default, .z files, both-side parts
+python3 -m unittest discover -s test -p 'test_roundup.py'        # 25 tests, made-up boards only
+python3 -I tools/render_odb_sheet.py /tmp/synth/synthetic-multilayer --layer procmap_bot --out /tmp/sheet   # the reference side alone, as PNGs
 ```
 
 Writes `<out>/<job>/report.json` (per layer: `xor_ratio` = XOR / union of ink; `missing_ratio` /
@@ -199,11 +229,14 @@ server) and `<out>/metrics.json` (numbers only).
 
 - `test/raster.py`: the one rasterizer both sides use (even-odd scanline, PNG writer, metrics).
 - `test/odb_render.py`: ODB++ side. Records from `valor_oracle.parse_feature_geometry`; standard
-  symbols per the spec plus `symbols/<name>` user symbols; per-file `UNITS` and `$n name I|M`
+  symbols per the ODB++ spec plus `symbols/<name>` user symbols; per-file `UNITS` and `$n name I|M`
   overrides; polarity in file order; rotation clockwise, orient 4-7/9 mirror X first (the spec,
   not kicad-cli's counter-clockwise orient 9, so KiCad-made boards show that convention as a diff).
   Layers from the matrix only: copper rows -> F.Cu / In<n>.Cu / B.Cu, mask/paste/silk by side,
   every DRILL row -> `Drill`, profile -> `Edge.Cuts` (both sides stroked 0.3 mm).
+- `test/odb_render_text.py`: our own reference font parser + T / V text renderer, which
+  `odb_render.py` draws text with; `tools/render_odb_sheet.py` is our reference renderer's CLI over
+  the same code (any job / step / layer to PNG).
 - `test/kicad_render.py`: KiCad side (pads, tracks, arcs, vias, zone fills, graphics, holes).
 - Frame: odb2kicad's (x, -y); the Edge.Cuts bbox shifts it only when its size matches the profile.
 - Siemens column: set `ODBVIEWER_HOME`, `DISPLAY` (Xvfb) and have `server.pl` on :56753 with the job
@@ -236,7 +269,10 @@ WASM bindings use Emscripten embind. The JS wrapper (`wasm/src/index.mjs`) handl
 - C++17, no external dependencies, POSIX filesystem calls only (opendir/readdir/stat)
 - Emscripten MEMFS handles filesystem calls transparently in WASM
 - **Units**: per file. `normalizeUnits()` (called by `parseOdbDirectory`) scales every file to mm by its own `UNITS=` line, else misc/info's `UNITS`, else INCH (the spec's default); a symbol's `I`/`M` suffix overrides its file's units. The writer then works in mm.
-- Native and WASM outputs must be byte-identical (enforced by test 3)
+- **Step origin**: `normalizeUnits()` also applies each layer's output transform (attrlist `.out_*`), strokes `T` text records from the job's font into the layer's lines, and moves the step by its stephdr `X_ORIGIN` / `Y_ORIGIN`.
+- **Files**: every parser opens its file through `openOdbFile()` (util/odb_file.h), which falls back to the UNIX-compressed `<name>.z`; new parsers must too, and must be lenient about empty or missing files.
+- **Report**: what the reader assumes or drops goes to `OdbDesign::report` as `warning: ...` / `info: ...` lines (`ConvertResult::report`, CLI `--report`, WASM `result.report`), not to stderr.
+- Native and WASM outputs must be byte-identical (enforced by tests 3 and 15)
 - `wasm/dist/` is committed — rebuild and commit after any C++ changes
 
 ## CI/CD
