@@ -1,7 +1,7 @@
 // Integration test for the odb2kicad-wasm JS wrapper
 // Tests both convertOdb() and convertOdbArchive() APIs.
 
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, mkdtempSync } from 'fs';
+import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, mkdtempSync, mkdirSync } from 'fs';
 import { join, relative, dirname } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
@@ -330,6 +330,151 @@ console.log('--- Test 16: Panel step (STEP-REPEAT) vs native ---');
   const nativeOutput = execSync(`"${nativeBin}" --step panel "${dir}"`, { encoding: 'utf-8' });
   assert.equal(panel.kicadPcb === nativeOutput, true, 'WASM output should be byte-identical to native CLI on a panel');
   console.log('  PASS: 2 x 2 copies at 90 deg, nets Board_<n>-, identical to native');
+}
+
+// --- Test 17: Mentor-style named attribute keys (",ID=7" among the numbered ones) convert ---
+// The 0.4.0 WASM aborted here ("Aborted()"): the reader threw on the key and a build without
+// exception support turns any throw into an abort. The native CLI skipped the key.
+console.log('--- Test 17: named attribute keys and a remaining throw do not abort ---');
+{
+  const nativeBin = join(__dirname, '..', '..', 'odb2kicad', 'build', 'odb2kicad');
+  const base = loadDir(join(samplesDir, 'odb-output'));
+  const feat = 'steps/pcb/layers/f.cu/features';
+  const edit = (fn) => base.map((f) => (f.path === feat ? { path: f.path, content: fn(f.content) } : f));
+  const writeJob = (files) => {
+    const dir = mkdtempSync(join(tmpdir(), 'odb2kicad-job-'));
+    for (const f of files) {
+      execSync(`mkdir -p "${dirname(join(dir, f.path))}"`);
+      writeFileSync(join(dir, f.path), f.content);
+    }
+    return dir;
+  };
+
+  const named = edit((c) => c.replace(/;0=0,1\n/, ';0=0,1,ID=7,UID=8\n'));
+  assert.ok(named.find((f) => f.path === feat).content.includes(',ID=7'), 'the fixture carries a named key');
+  const ok = await convertOdb(named);
+  assert.equal(ok.success, true, ok.error);
+  const nativeNamed = execSync(`"${nativeBin}" "${writeJob(named)}"`, { encoding: 'utf-8' });
+  assert.equal(ok.kicadPcb === nativeNamed, true, 'WASM output should be byte-identical to native CLI');
+
+  // a number too large for a double still throws inside the reader: the WASM reports it like the
+  // native CLI does, and the same module keeps working (no reset, no reload)
+  const huge = edit((c) => c.replace(/^\$0 \S+/m, '$0 r' + '9'.repeat(400)));
+  const bad = await convertOdb(huge);
+  assert.equal(bad.success, false);
+  assert.equal(bad.code, 'internal', `not a crash: ${bad.code}: ${bad.error}`);
+  assert.match(bad.error, /converter failed: stod/);
+  const after = await convertOdb(base);
+  assert.equal(after.success, true, 'the next conversion works on the same module');
+  console.log(`  PASS: named keys read, identical to native; "${bad.error}" reported, module still usable`);
+}
+
+// --- Test 18: the raw module (what the browser demo calls) returns errors instead of aborting ---
+console.log('--- Test 18: raw module: an error string, not an abort ---');
+{
+  const initModule = (await import(join(__dirname, '..', 'dist', 'odb2kicad_wasm.mjs'))).default;
+  const M = await initModule();
+  const files = loadDir(join(samplesDir, 'odb-output'));
+  const write = (fn) => {
+    for (const f of files) {
+      const full = '/odb/' + f.path;
+      const parts = full.split('/').slice(1, -1);
+      for (let i = 1; i <= parts.length; i++) try { M.FS.mkdir('/' + parts.slice(0, i).join('/')); } catch (_) {}
+      M.FS.writeFile(full, fn(f));
+    }
+  };
+  write((f) => (f.path.endsWith('f.cu/features') ? f.content.replace(/^\$0 \S+/m, '$0 r' + '9'.repeat(400)) : f.content));
+  const raw = M.convertOdb('/odb');
+  assert.match(raw, /^ERROR: internal: the converter failed: stod/);
+  write((f) => f.content);
+  assert.ok(M.convertOdb('/odb').startsWith('(kicad_pcb'), 'the same instance converts the next job');
+  console.log(`  PASS: "${raw.slice(0, 60)}", then a clean conversion on the same instance`);
+}
+
+// --- Test 19: a made-up rigid-flex job (INCH, ;ID= attributes, inner-face parts) as a .tgz matches native ---
+console.log('--- Test 19: made-up rigid-flex job (.tgz) vs native ---');
+{
+  const nativeBin = join(__dirname, '..', '..', 'odb2kicad', 'build', 'odb2kicad');
+  const rows = [['COMP_+_LEFT', 'COMPONENT'], ['COMP_+_TOP', 'COMPONENT'], ['SMT', 'SOLDER_MASK'], ['TOP', 'SIGNAL'], ['FLEX_1', 'SIGNAL'],
+    ['FLEX_2', 'POWER_GROUND'], ['BOTTOM', 'SIGNAL'], ['SMB', 'SOLDER_MASK'], ['COMP_+_BOT', 'COMPONENT'], ['DRL', 'DRILL'], ['DRL_FLEX', 'DRILL'],
+    ['ASSEMT', 'DOCUMENT'], ['ASSEMB', 'DOCUMENT']];
+  const span = { DRL: ['TOP', 'BOTTOM'], DRL_FLEX: ['FLEX_1', 'FLEX_2'] };
+  const matrix = 'STEP {\n COL=1\n NAME=RF\n}\n' + rows.map(([name, type], i) => `LAYER {\n ROW=${i + 1}\n CONTEXT=${type === 'DOCUMENT' ? 'MISC' : 'BOARD'}\n` +
+    ` TYPE=${type}\n NAME=${name}\n POLARITY=POSITIVE\n START_NAME=${span[name]?.[0] ?? ''}\n END_NAME=${span[name]?.[1] ?? ''}\n}\n`).join('');
+  let uid = 1000;
+  const id = (attr = '') => `;${attr}${attr ? ',' : ''}ID=${uid++}`;   // a named key after the numbered ones, or alone
+  const features = (syms, body) => `UNITS=INCH\n${syms.map((s, i) => `$${i} ${s}\n`).join('')}@0 .smd\n@1 .drill\n${body.join('\n')}\n`;
+  // 40 x 12 two-pin parts at multiples of 30 deg: top and bottom on the rigid ends, left on the flex middle
+  const parts = [];
+  for (let i = 0; i < 40; i++) {
+    for (let j = 0; j < 12; j++) {
+      parts.push({ x: 0.2 + 0.14 * i, y: 0.2 + 0.14 * j, rot: 30 * ((i + j) % 12), side: i > 12 && i < 27 ? 'left' : j % 2 ? 'bot' : 'top' });
+    }
+  }
+  const pins = (p) => [-0.03, 0.03].map((d) => {
+    const a = (p.rot * Math.PI) / 180, dx = p.side === 'bot' ? -d : d;
+    return [(p.x + dx * Math.cos(a)).toFixed(6), (p.y - dx * Math.sin(a)).toFixed(6)];
+  });
+  const flashes = (bottom) => parts.filter((p) => (p.side === 'bot') === bottom)
+    .flatMap((p) => pins(p).map(([x, y]) => `P ${x} ${y} 0 P 0 8 ${p.rot}.0 ${id('0')}`));
+  const components = (side) => 'UNITS=INCH\n@0 .comp_mount_type\n' + parts.filter((p) => p.side === side).map((p, k) => {
+    const m = side === 'bot' ? 'M' : 'N';
+    return `CMP 0 ${p.x.toFixed(6)} ${p.y.toFixed(6)} ${p.rot}.0 ${m} ${side[0].toUpperCase()}${k + 1} CHIP ${id('0=1')}\n` +
+      pins(p).map(([x, y], n) => `TOP ${n} ${x} ${y} ${p.rot}.0 ${m} 1 ${n} ${n + 1}\n`).join('');
+  }).join('');
+  const vias = Array.from({ length: 39 }, (_, i) => `${(0.27 + 0.14 * i).toFixed(4)} 0.13`);
+  const viaPads = () => vias.map((v) => `P ${v} 2 P 0 0 ${id()}`);
+  const holes = (odd) => vias.filter((_, i) => i % 2 === odd).map((v) => `P ${v} 0 P 1 0 ${id('1=2')}`);
+  const traces = (y) => Array.from({ length: 11 }, (_, i) => `L 0.1 ${(y + 0.14 * i).toFixed(4)} 5.8 ${(y + 0.14 * i).toFixed(4)} 1 P 0 ${id()}`);
+  const dash = (i) => {
+    const x = (i % 500) * 0.01, y = (Math.floor(i / 500) * 0.009).toFixed(3);
+    return `L ${x.toFixed(3)} ${y} ${(x + 0.005).toFixed(3)} ${y} 0 P 0 ${id()}`;
+  };
+  const files = {
+    'matrix/matrix': matrix,
+    'misc/info': 'JOB_NAME=rigid_flex\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=made-up\nUNITS=INCH\n',
+    'steps/rf/stephdr': 'UNITS=INCH\nX_DATUM=0\nY_DATUM=0\n',
+    'steps/rf/attrlist': 'UNITS=INCH\n.board_thickness=0.05\n',
+    // two rigid ends joined by a narrower flex, one corner an arc
+    'steps/rf/profile': 'UNITS=INCH\nS P 0\nOB 0 0 I\nOS 0 2\nOS 2 2\nOS 2 1.9\nOS 4 1.9\nOS 4 2\nOS 5.8 2\nOC 6 1.8 5.8 1.8 Y\nOS 6 0\nOS 0 0\nOE\nSE\n',
+    'steps/rf/eda/data': 'HDR made-up CAD\nUNITS=INCH\nLYR top bottom\nNET $NONE$;;ID=1\nNET N1;;ID=2\nPKG CHIP 0.06 -0.05 -0.02 0.05 0.02;;ID=3\nRC -0.05 -0.02 0.1 0.04\n' +
+      'PIN 1 S -0.03 0 0 E S;;ID=4\nRC -0.045 -0.015 0.03 0.03\nPIN 2 S 0.03 0 0 E S;;ID=5\nRC 0.015 -0.015 0.03 0.03\n',
+    'steps/rf/layers/top/features': features(['rect30x24', 'r5', 'r16'], [...flashes(false), ...traces(0.27), ...viaPads()]),
+    'steps/rf/layers/flex_1/features': features(['r8', 'r5', 'r16'], [...traces(0.24), ...viaPads()]),
+    'steps/rf/layers/flex_2/features': features(['r8', 'r5', 'r16'], [`S P 0 ${id()}`, 'OB 0.05 0.05 I', 'OS 0.05 1.85', 'OS 5.75 1.85', 'OS 5.75 0.05', 'OS 0.05 0.05', 'OE',
+      'OB 3 1 H', 'OC 3 1 3.1 1 Y', 'OE', 'SE', ...viaPads()]),
+    'steps/rf/layers/bottom/features': features(['rect30x24', 'r5', 'r16'], [...flashes(true), ...traces(0.27), ...viaPads()]),
+    'steps/rf/layers/smt/features': features(['rect34x28'], flashes(false)),
+    'steps/rf/layers/smb/features': features(['rect34x28'], flashes(true)),
+    'steps/rf/layers/drl/features': features(['r8'], holes(0)),
+    'steps/rf/layers/drl_flex/features': features(['r6'], holes(1)),
+    'steps/rf/layers/comp_+_top/components': components('top'),
+    'steps/rf/layers/comp_+_bot/components': components('bot'),
+    'steps/rf/layers/comp_+_left/components': components('left'),
+    // one drawing over the 100000-feature limit (left out), one under it (drawn on a User layer)
+    'steps/rf/layers/assemt/features': features(['r2'], Array.from({ length: 100001 }, (_, i) => dash(i))),
+    'steps/rf/layers/assemb/features': features(['r4'], [`L 0.1 0.1 5.9 0.1 0 P 0 ${id()}`, `A 1 1 1.2 1 1.1 1 0 P 0 Y ${id()}`]),
+  };
+  const dir = join(tmpDir, 'rf', 'rigid_flex');
+  for (const [k, v] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, k)), { recursive: true });
+    writeFileSync(join(dir, k), v);
+  }
+  const nativeOutput = execSync(`"${nativeBin}" "${dir}"`,
+    { encoding: 'utf-8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  execSync(`tar czf "${join(tmpDir, 'rigid_flex.tgz')}" -C "${join(tmpDir, 'rf')}" rigid_flex`);
+  const result = await convertOdbArchive(readFileSync(join(tmpDir, 'rigid_flex.tgz')));
+  assert.equal(result.success, true, result.error);
+  assert.equal(result.kicadPcb === nativeOutput, true, 'WASM output should be byte-identical to native CLI');
+  assert.ok(result.report.some((l) => l.includes('ASSEMT')), 'the report names the document layer left out');
+  assert.ok(result.kicadPcb.includes('"ASSEMB"'), 'the smaller document layer is drawn');
+  assert.ok(result.kicadPcb.includes('(thickness 1.27)'), 'the board thickness is read');
+  assert.ok(result.kicadPcb.includes('"In2.Cu"') && result.kicadPcb.includes('(via blind'), 'four copper layers, blind vias on the flex pair');
+  for (const side of ['top', 'left', 'bot']) {
+    const got = result.kicadPcb.match(new RegExp(`"Reference" "${side[0].toUpperCase()}\\d+"`, 'g'))?.length;
+    assert.equal(got, parts.filter((p) => p.side === side).length, `every comp_+_${side} part is placed`);
+  }
+  console.log(`  PASS: ${parts.length} parts, ${result.kicadPcb.length} chars, identical to native, ${result.report.length} report lines`);
 }
 
 console.log('\nAll tests PASSED');
